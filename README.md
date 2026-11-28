@@ -17,6 +17,50 @@ python3 demo.py
 
 可核对：版本 4 修复 b、c，重开 b 依然是版本 4；两个副本离线时以 1/2 拒绝读取。
 
+## 共享载荷额度与安全回收（read_repair.py）
+
+`Replica(name, path, *, byte_limit=N)` 可为一块盘启用 0–16 MiB 的载荷额度。额度写进该库：之后省略 `byte_limit` 重新打开会沿用原值，传入不同值则抛 `ValueError`。从旧库首次启用时保留全部键与各自的版本，并将逐字节相同的载荷合并为一份；若启用前的初始占用已超额则抛 `CapacityExceeded`，旧库仍可用旧接口打开。未启用额度的库完全保持原行为。
+
+- **占用口径**：`used_bytes()` 返回按不同载荷 `len(payload)` 求和的活载荷总字节数（不含 SQLite 行、索引和空闲页），仅限额库可用。逐字节相等的载荷只计一次、只存一份活正文；各键仍独立保留版本，不同盘之间不共享。删除最后一个引用后额度立即可复用，不必压缩文件。
+- **写入**：`put` 先按旧规则处理不前进的版本与同版本冲突，再按写入完成后的净占用判断是否接纳；给已有载荷增加引用不另占额度，更新唯一引用时旧载荷腾出的空间可用于同一笔写入。超额抛 `CapacityExceeded`（含 `required_bytes` 与 `limit`），失败后旧键、旧载荷与占用均不变。成功写入与空间核算在同一事务中生效。打开限额库与常规 `put` 都不扫描整库载荷。
+- **安全回收**：`reclaim(target, witnesses, candidates, minimum_bytes)` 由运维对限额盘调用。`witnesses` 恰好是另外两个名字与文件路径都互异的副本；只有两个旁证盘都能读出与目标盘该键完全相同的 `Record` 时，该键才可移除。缺失、离线、版本或载荷不同的旁证都不作数，旁证盘只读取、绝不回写修复。一份载荷仅当它在目标盘上的所有引用都可移除时才能整体回收。组合选择优先移除键最少，其次实际释放字节最少，再按升序键元组字典序取最小；找不到能释放至少 `minimum_bytes` 的组合时返回空元组并保留全部键。返回实际移除的升序键元组。SQLite I/O 错误向调用方传递，失败不会留下部分移除；目标盘离线抛 `ReplicaUnavailable`。
+- **读修复**：`Reader.get` 裁决出赢家后，应修盘若仅因额度不足写不下，读者仍得到赢家，该盘进入 `ReadResult.repair_full`，`repaired` 只列实际写入的盘，`unavailable` 仍列不可用盘。读修复不会自行删键。
+
+适用范围：最多 4,096 个键、每键最长 128 字符、载荷最多 4 KiB、额度为 0–16 MiB 的整数字节；每次回收最多 16 个互异候选键，`minimum_bytes` 为 1 字节–16 MiB。非法输入抛 `ValueError`。
+
+最小可运行示例（`demo_capacity.py`）：
+
+```python
+from read_repair import CapacityExceeded, Reader, Record, Replica, reclaim
+
+a = Replica("a", "a.db")                 # 旧库：两个冷键共享 4 字节载荷
+a.put("cold1", Record(1, b"PPPP"))
+a.put("cold2", Record(4, b"PPPP"))
+a.put("spare", Record(3, b"XXX"))
+
+a = Replica("a", "a.db", byte_limit=8)   # 启用 8 字节额度，占用 8
+print(a.used_bytes())
+
+b = Replica("b", "b.db")
+c = Replica("c", "c.db")
+for witness in (b, c):                   # 两个旁证已持有相同记录
+    for key in ("cold1", "cold2", "spare"):
+        witness.put(key, a.read(key))
+print(reclaim(a, [b, c], ["cold1", "cold2", "spare"], 4))  # ('cold1', 'cold2')
+
+b.put("hot", Record(2, b"ZZZZ"))         # 只在 b 上
+result = Reader([a, b, c], 2).get("hot")
+print(result.record, result.repaired, result.repair_full)
+# record=v2 payload；a 腾出空间后实际写入 → repaired=('a',)，repair_full=()
+```
+
+若首次读 `hot` 时 a 仍占满，`get` 仍返回赢家记录，`repaired` 只含实际写入的盘，`repair_full` 列出因额度不足未修的 a；回收腾出空间后再次读取，a 会被实际修复。
+
+```sh
+python3 demo_capacity.py
+python3 -m unittest tests.test_capacity_reclaim -v
+```
+
 ## 进程内异步读取入口（async_reader.py）
 
 `AsyncReader` 在不改变 `Reader.get` 同步语义的前提下，提供可取消、有背压的异步读取，服务前台请求与后台修复执行方：
