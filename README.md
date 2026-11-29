@@ -76,3 +76,47 @@ python3 -m unittest tests.test_async_reader -v
 ```
 
 可核对：同键请求共用轮次与单盘单次读取、取消语义、`ServiceBusy` 背压、修复的 `storage_error`/`written`/`skipped` 分类，以及重开数据库后的真实落盘值。
+
+## 三副本整版发布与读修复（release_store.py）
+
+服务启动时一起加载的多个配置键，若发布方分别写 `Replica.put`、消费方分别调 `Reader.get`，可能把新格式的 `schema` 和旧格式的 `rules` 拼在一起。`ReleaseStore(state_path, replicas)` 把同一组固定的三份副本（名字、盘路径、既有额度在托管期固定）作为一个整体，用同一配置可重开。协调文件与三份互异的 SQLite 文件在同一个本地目录，只持久保存整版号、整版令牌与副本配置；载荷的持久副本只放在对应的副本库及其 SQLite 日志中。每盘只保留当前完整版本和最多一个尚待定案或清理的替代版本。
+
+- **托管**：首次托管时三盘必须可用、键及 `Record` 完全相同，作为第 0 版；初值不一致以 `ValueError` 拒绝初始化。整版号从 0 逐次加一，与单键 `Record.version` 分开。
+- **发布**：`publish(expected_generation, changes, targets, *, checkpoint=None)` 接收 1–64 个键到 `Record` 的非空映射和本次负责持久化的两个不同副本名；未列出的键保留，允许新增键。已有键的记录版本必须推进：同版本异内容抛 `VersionConflict`，其他未推进的变更抛 `ValueError`。先核对 `expected_generation`，对不上抛 `GenerationMismatch`（带 `actual`，只查协调文件，指定盘离线也能判明上次发版是否生效）；整版号匹配后指定盘离线抛 `ReplicaUnavailable`；选了尚未接住当前版的盘抛 `StaleReplica`（`replicas` 按配置顺序列出滞后盘）。限额盘按**完整新版**的不同载荷字节预检，整批更新可复用它释放的同一份旧载荷空间；最终镜像超限抛原 `CapacityExceeded`（`required_bytes`/`limit` 按该盘实际最终需要），拒绝后指定盘的 `Replica.read` 与 `used_bytes()` 可核对原内容与占用未变。旧值与待定值可为定案临时共存，但不一起计入可见版本的额度。
+- **两阶段提交与故障复现**：先把完整新版作为待定版持久写入第一份指定盘（`checkpoint("between_targets")` 在此触发），再写第二份；随后把提交决定持久写进协调文件（`checkpoint("after_commit")` 在决定成立、清理与返回之前触发）。两个点都能用子进程直接退出并在新进程重开确认留存：未提交的准备工作重开后读者只能取到旧版；已提交的整版即使发布进程没来得及返回，重开仍须交付。恢复后用原整版号重试未提交的发布即可；已提交的发布会收到 `GenerationMismatch`。
+- **读取**：`get_many(keys)` 接收 1–64 个互异键，返回 `generation`、按请求顺序的 `records`（缺键为 `None`）及按配置顺序的 `observed`/`repaired`/`unavailable`/`repair_full`。至少两份副本实际响应（离线不算），否则抛 `QuorumUnavailable` 且不修复。只从一份拥有当前已提交整版的响应盘取值，不逐键选择版本；找不到合格来源或同一已提交整版内容不一致时抛 `ReleaseInconsistent` 且不修复。SQLite 存储错误向外传递。
+- **读修复**：取得完整来源后，把已响应的滞后盘整体带到同一已提交整版（即使只请求了一个键），版号资格、全部记录与额度状态在同一事务生效。限额盘放不下新版时仍把正确版本交给读者，该盘列入 `repair_full`，原记录、占用与版号资格均保留。修复成功的盘可直接参加下一次发布，重开也有效。
+
+作用域：每盘最多 4,096 键、键最长 128 字符、载荷最多 4 KiB、整版号用 SQLite 非负整数范围；非法输入抛 `ValueError`。不限额盘与限额盘可同组参加，各自沿用额度规则；原 `Replica`、`Reader`、`AsyncReader`、`reclaim` 接口与语义不变。
+
+最小可运行示例（`demo_release.py`）：
+
+```python
+from read_repair import Record, Replica
+from release_store import GenerationMismatch, ReleaseStore, StaleReplica
+
+# 三盘分别写入相同初值后托管为第 0 版（协调文件在同目录）
+store = ReleaseStore("release.state", [Replica(n, f"{n}.db", byte_limit=8) for n in "abc"])
+
+# 整版发布：schema/rules 一起推进到 v2，由 a、b 负责持久化
+store.publish(0, {"schema": Record(2, b"QQQQQ"), "rules": Record(2, b"QQQQQ")}, ("a", "b"))
+
+# 中断后判明结果：用原整版号重试，GenerationMismatch.actual 已前进 = 上次已提交，
+# 否则发布未生效、可安全重试
+try:
+    store.publish(0, {"schema": Record(3, b"RRRR")}, ("a", "b"))
+except GenerationMismatch as error:
+    print(error.actual)          # 1 → 上次发布已生效
+
+# 选了尚未接住当前版的盘会被拒；先任意 get_many 读修复滞后盘，再重试发版
+try:
+    store.publish(1, {"side": Record(2, b"SSS")}, ("a", "c"))
+except StaleReplica as error:
+    store.get_many(["schema"])   # 修复 error.replicas 列出的滞后盘
+    store.publish(1, {"side": Record(2, b"SSS")}, ("a", "c"))
+```
+
+```sh
+python3 demo_release.py
+python3 -m unittest tests.test_release_store -v
+```
